@@ -1,0 +1,139 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Projections • Standalone</title>
+  <style>
+    html, body { margin: 0; height: 100%; width: 100%; background: #000; overflow: hidden; }
+    #canvas { position: absolute; inset: 0; width: 100%; height: 100%; outline: none; touch-action: none; }
+  </style>
+</head>
+<body>
+  <canvas id="canvas" tabindex="0"></canvas>
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "https://unpkg.com/three@0.172.0/build/three.module.js",
+        "lil-gui": "https://unpkg.com/lil-gui@0.20.0/dist/lil-gui.esm.js",
+        "@sparkjsdev/spark": "https://unpkg.com/@sparkjsdev/spark@0.1.6/dist/spark.module.js"
+      }
+    }
+  </script>
+  <script type="module">
+    import * as THREE from "three";
+    import { SplatMesh, SparkRenderer, dyno, SparkControls } from "@sparkjsdev/spark";
+    import { GUI } from "lil-gui";
+
+    async function getAssetFileURL(assetFile) {
+      // Minimal mapping sin assets.json ni dist
+      const ASSET_URLS = {
+        "valley.spz": "https://sparkjs.dev/assets/splats/valley.spz",
+        "woobles.spz": "https://sparkjs.dev/assets/splats/woobles.spz",
+        "penguin.spz": "https://sparkjs.dev/assets/splats/penguin.spz",
+      };
+      return ASSET_URLS[assetFile] ?? null;
+    }
+
+    const canvas = document.getElementById("canvas");
+    const renderer = new THREE.WebGLRenderer({ canvas, antialias: true });
+    renderer.setSize(window.innerWidth, window.innerHeight);
+    renderer.setClearColor(new THREE.Color(0x222222), 1);
+
+    const scene = new THREE.Scene();
+    const spark = new SparkRenderer({ renderer });
+    scene.add(spark);
+
+    const camera = new THREE.PerspectiveCamera(60, window.innerWidth / window.innerHeight, 0.1, 1000);
+    camera.position.set(0, 15, 10);
+    camera.lookAt(0, 0, 0);
+
+    const controls = new SparkControls({ canvas: renderer.domElement });
+    controls.fpsMovement.moveSpeed = 6.0;
+    controls.fpsMovement.rotateSpeed = 3.0;
+
+    function createGeoModifier(timeValue, uniforms) {
+      return dyno.dynoBlock(
+        { gsplat: dyno.Gsplat },
+        { gsplat: dyno.Gsplat },
+        ({ gsplat }) => {
+          const d = new dyno.Dyno({
+            inTypes: { gsplat: dyno.Gsplat, time: "float", offsetX: "float", offsetY: "float", offsetZ: "float", scale: "float", rotateEnabled: "float" },
+            outTypes: { gsplat: dyno.Gsplat },
+            globals: () => [dyno.unindent(`
+              mat2 rot(float t) { return mat2(cos(t), -sin(t), sin(t), cos(t)); }
+            `)],
+            statements: ({ inputs, outputs }) => dyno.unindentLines(`
+              ${outputs.gsplat} = ${inputs.gsplat};
+              vec3 p = ${inputs.gsplat}.center;
+              vec3 s = ${inputs.gsplat}.scales;
+              float t = ${inputs.time};
+              vec3 offset = vec3(${inputs.offsetX}, ${inputs.offsetY}, ${inputs.offsetZ})*.5;
+              float scale = ${inputs.scale};
+              p+=offset;
+              float sc=scale/dot(p,p);
+              p *= sc;
+              s *= sc;
+              p.xz = rot(t * 0.5 * ${inputs.rotateEnabled}) * p.xz;
+              ${outputs.gsplat}.center = p;
+              ${outputs.gsplat}.scales = s;
+            `),
+          });
+          gsplat = d.apply({ gsplat, time: timeValue, offsetX: uniforms.offsetX, offsetY: uniforms.offsetY, offsetZ: uniforms.offsetZ, scale: uniforms.scale, rotateEnabled: uniforms.rotateEnabled }).gsplat;
+          return { gsplat };
+        }
+      );
+    }
+
+    const animationTime = dyno.dynoFloat(0.0);
+    const uOffsetX = dyno.dynoFloat(0.0);
+    const uOffsetY = dyno.dynoFloat(0.0);
+    const uOffsetZ = dyno.dynoFloat(0.0);
+    const uScale = dyno.dynoFloat(8.0);
+    const uRotateEnabled = dyno.dynoFloat(1.0);
+
+    let splatMeshRef = null;
+    async function loadSplat(assetName) {
+      try {
+        if (splatMeshRef) { try { splatMeshRef.dispose?.(); } catch {} scene.remove(splatMeshRef); splatMeshRef = null; }
+        const url = await getAssetFileURL(assetName);
+        const mesh = new SplatMesh({ url });
+        mesh.worldModifier = createGeoModifier(animationTime, { offsetX: uOffsetX, offsetY: uOffsetY, offsetZ: uOffsetZ, scale: uScale, rotateEnabled: uRotateEnabled });
+        mesh.updateGenerator();
+        mesh.position.set(0,0,0);
+        mesh.rotation.set(Math.PI, 0, 0);
+        mesh.scale.set(1,-1,1);
+        scene.add(mesh);
+        splatMeshRef = mesh;
+      } catch (e) { console.error(e); }
+    }
+
+    window.addEventListener("resize", () => {
+      renderer.setSize(window.innerWidth, window.innerHeight);
+      camera.aspect = window.innerWidth / window.innerHeight;
+      camera.updateProjectionMatrix();
+    });
+
+    let lastTime = 0;
+    renderer.setAnimationLoop((timeMs) => {
+      const t = timeMs / 1000.0; lastTime = t;
+      animationTime.value = t;
+      if (splatMeshRef) splatMeshRef.updateVersion();
+      controls.update(camera);
+      renderer.render(scene, camera);
+    });
+
+    const gui = new GUI();
+    const ASSETS = ["valley.spz", "woobles.spz", "penguin.spz"];
+    const PARAMS = { asset: "valley.spz", offset: {x:0,y:0,z:0}, scale: 8.0, autorotate: true };
+    gui.add(PARAMS, "asset", ASSETS).name("asset").onChange((v)=>loadSplat(v));
+    gui.add(PARAMS.offset, "x").min(-1).max(1).step(0.01).name("offset.x").onChange(v=>uOffsetX.value=v);
+    gui.add(PARAMS.offset, "y").min(-1).max(1).step(0.01).name("offset.y").onChange(v=>uOffsetY.value=v);
+    gui.add(PARAMS.offset, "z").min(-1).max(1).step(0.01).name("offset.z").onChange(v=>uOffsetZ.value=v);
+    gui.add(PARAMS, "scale").min(1).max(50).step(0.1).name("scale").onChange(v=>uScale.value=v);
+    gui.add(PARAMS, "autorotate").name("autoRotate").onChange(v=>uRotateEnabled.value = v?1.0:0.0);
+
+    loadSplat(PARAMS.asset);
+  </script>
+</body>
+</html>
